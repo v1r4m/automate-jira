@@ -30,6 +30,8 @@ from datetime import datetime, timedelta, timezone
 
 GITHUB_API = "https://api.github.com"
 LABEL_PREFIX = "gh-commit-"
+# 승인 흐름을 타는 ITSM 요청은 상태를 바꾸지 않고, 머지를 알리는 코멘트만 한 번 남긴 뒤 이 라벨을 붙인다.
+MERGED_LABEL = "gh-merged"
 
 
 def env(name: str, default: str | None = None, required: bool = False) -> str:
@@ -291,17 +293,37 @@ class Jira:
     def create_issue(self, fields: dict) -> str:
         return self.call("POST", "/rest/api/3/issue", {"fields": fields})["key"]
 
+    def create_request(self, service_desk: str, request_type: str, answers: dict) -> str:
+        """포털과 같은 경로로 고객 요청을 만든다. 양식(form)에 답해야 자동화가 승인자·담당자를 채운다."""
+        return self.call("POST", "/rest/servicedeskapi/request", {
+            "serviceDeskId": service_desk, "requestTypeId": request_type,
+            "requestFieldValues": {}, "form": {"answers": answers},
+        })["issueKey"]
+
+    def update_fields(self, key: str, fields: dict) -> None:
+        self.call("PUT", f"/rest/api/3/issue/{key}", {"fields": fields})
+
+    def add_label(self, key: str, label: str) -> None:
+        self.call("PUT", f"/rest/api/3/issue/{key}", {"update": {"labels": [{"add": label}]}})
+
+    def comment(self, key: str, text: str) -> None:
+        self.call("POST", f"/rest/api/3/issue/{key}/comment", {"body": {
+            "type": "doc", "version": 1,
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}],
+        }})
+
     def link(self, a: str, b: str, link_type: str) -> None:
         self.call("POST", "/rest/api/3/issueLink", {
             "type": {"name": link_type}, "outwardIssue": {"key": a}, "inwardIssue": {"key": b},
         })
 
     def open_commit_issues(self, projects: list[str], labels: list[str]):
-        """아직 완료되지 않은 자동 생성 이슈를 (key, owner, repo, sha) 로 돌려준다."""
+        """아직 완료되지 않고 머지 확인 전인 자동 생성 이슈를 (key, owner, repo, sha) 로 돌려준다."""
         quoted = ", ".join(f'"{label}"' for label in labels)
         in_projects = ", ".join(f'"{p}"' for p in projects)
         body = {
-            "jql": f"project in ({in_projects}) AND labels in ({quoted}) AND statusCategory != Done",
+            "jql": f'project in ({in_projects}) AND labels in ({quoted}) AND labels != "{MERGED_LABEL}"'
+                   " AND statusCategory != Done",
             "fields": ["description"],
             "maxResults": 100,
         }
@@ -335,7 +357,8 @@ class Jira:
                 path.append(done)
                 break
             # 진행 중 상태를 우선 거치고, SMSDEV 처럼 '백로그 → 미해결' 을 먼저 지나야 하면 할 일 상태도 거친다.
-            candidates = [t for t in transitions if t["to"]["name"] not in visited]
+            candidates = [t for t in transitions if t["to"]["name"] not in visited
+                          and not any(w in f"{t['name']} {t['to']['name']}".lower() for w in HOLD_WORDS)]
             step = next((t for category in ("indeterminate", "new") for t in candidates
                          if t["to"]["statusCategory"]["key"] == category), None)
             if not step:
@@ -349,16 +372,17 @@ class Jira:
             return None
 
         if not dry_run:
-            self.call("POST", f"/rest/api/3/issue/{key}/comment", {"body": {
-                "type": "doc", "version": 1,
-                "content": [{"type": "paragraph", "content": [{"type": "text", "text": comment}]}],
-            }})
+            self.comment(key, comment)
             self.call("POST", f"/rest/api/3/issue/{key}/transitions", {"transition": {"id": path[-1]["id"]}})
         return " → ".join(t["to"]["name"] for t in path)
 
 
 # 상태 분류는 '완료'지만 작업이 끝난 게 아닌 전환 (예: ITSM 의 '취소')
 NOT_DONE_WORDS = ("취소", "거절", "반려", "철회", "cancel", "reject", "decline", "won't", "invalid", "duplicate")
+
+
+# 진행 중 분류지만 작업을 멈추는 전환. 완료로 가는 길에 거치면 안 된다 (예: ITSM 의 '보류').
+HOLD_WORDS = ("보류", "hold")
 
 
 def pick_done_transition(transitions: list[dict], preferred: str) -> dict | None:
@@ -652,6 +676,25 @@ def task_fields(c: Commit, detail: dict, task: dict, project: str, issue_type: s
     return fields
 
 
+# ITSM 「시스템 변경 요청(신규/개선)」 양식의 질문 번호 (양식 템플릿 d30ecaf0…). 양식이 바뀌면 같이 고친다.
+FORM_SUMMARY, FORM_BACKGROUND, FORM_DESCRIPTION = "16", "6", "9"
+FORM_APPROVER, FORM_SYSTEM = "34", "100"
+FORM_HAS_DEADLINE, FORM_HAS_WISH_DATE = "11", "13"  # 선택지 "2" = 아니오
+
+
+def request_answers(c: Commit, fields: dict, ticket: dict | None, system_id: str, approver: str) -> dict:
+    background = (ticket or {}).get("background") or f"{c.repo} 커밋 {c.sha[:12]} 의 변경 사항을 운영에 반영하기 위한 요청입니다."
+    return {
+        FORM_SUMMARY: {"text": fields["summary"]},
+        FORM_BACKGROUND: {"adf": {"type": "doc", "version": 1, "content": [adf_paragraph(background)]}},
+        FORM_DESCRIPTION: {"adf": fields["description"]},
+        FORM_APPROVER: {"users": [approver]},
+        FORM_SYSTEM: {"choices": [system_id]},
+        FORM_HAS_DEADLINE: {"choices": ["2"]},
+        FORM_HAS_WISH_DATE: {"choices": ["2"]},
+    }
+
+
 def require_issue_type(jira: Jira, project: str, issue_type: str, env_name: str) -> None:
     available = jira.issue_type_names(project)
     if issue_type not in available:
@@ -679,6 +722,13 @@ def create_issues(gh: GitHub, jira: Jira, org: str, project: str, labels: list[s
 
     components = env_map("REPO_COMPONENTS")
     epic_projects = env_map("REPO_EPIC_PROJECTS")
+    # JIRA_REQUEST_TYPE_ID 가 있으면 ITSM 에 '작업' 대신 승인 흐름을 타는 고객 요청을 만든다.
+    # 요청의 필수 항목인 '시스템' 을 정할 수 없는 레포(REPO_ITSM_SYSTEMS 에 없고 * 기본값도 없음)는 ITSM 에 만들지 않는다.
+    request_type = env("JIRA_REQUEST_TYPE_ID")
+    systems = env_map("REPO_ITSM_SYSTEMS")
+
+    def system_of(c: Commit) -> str | None:
+        return systems.get(repo_name(c)) or systems.get("*")
 
     def repo_name(c: Commit) -> str:
         return c.repo.split("/", 1)[1]
@@ -694,15 +744,25 @@ def create_issues(gh: GitHub, jira: Jira, org: str, project: str, labels: list[s
         epic_project = epic_projects.get(repo_name(c))
         return bool(epic_project) and c.label not in epic_existing[epic_project]
 
-    todo = [c for c in commits if c.label not in existing or needs_epic(c)]
-    new_count = sum(c.label not in existing for c in todo)
+    def needs_itsm(c: Commit) -> bool:
+        return c.label not in existing and (not request_type or system_of(c) is not None)
+
+    unmapped = sorted({repo_name(c) for c in commits if c.label not in existing and not needs_itsm(c)})
+    if unmapped:
+        print(f"  ! REPO_ITSM_SYSTEMS 에 없는 레포라 ITSM 요청을 만들지 않음: {', '.join(unmapped)}")
+    todo = [c for c in commits if needs_itsm(c) or needs_epic(c)]
+    new_count = sum(needs_itsm(c) for c in todo)
     print(f"이미 등록됨 {len(commits) - new_count}개, 새로 생성할 커밋 {new_count}개, "
           f"에픽만 만들 커밋 {len(todo) - new_count}개")
     if not todo:
         return 0
 
     issue_type = env("JIRA_ISSUE_TYPE", "Task")
-    require_issue_type(jira, project, issue_type, "JIRA_ISSUE_TYPE")
+    if request_type:
+        service_desk = env("JIRA_SERVICE_DESK_ID", required=True)
+        approver = env("ITSM_APPROVER_ACCOUNT_ID", required=True)
+    else:
+        require_issue_type(jira, project, issue_type, "JIRA_ISSUE_TYPE")
     epic_type = env("EPIC_ISSUE_TYPE", "에픽")
     task_type = env("EPIC_TASK_TYPE", "작업")
     for epic_project in {epic_projects[repo_name(c)] for c in todo if needs_epic(c)}:
@@ -726,8 +786,11 @@ def create_issues(gh: GitHub, jira: Jira, org: str, project: str, labels: list[s
             epic_fields = epic_project and issue_fields(c, detail, ticket, epic_project, epic_type, labels, assignee)
             if dry_run:
                 key = existing.get(c.label)
-                print(f"  [dry-run] {c.repo}@{c.sha[:7]} → {key or '(새 이슈)'} {fields['summary']}"
-                      + (f" / 컴포넌트 {fields['components'][0]['name']}" if "components" in fields and not key else "")
+                kind = "(새 시스템 변경 요청)" if request_type else "(새 이슈)"
+                print(f"  [dry-run] {c.repo}@{c.sha[:7]} → {key or (kind if needs_itsm(c) else '(ITSM 없음)')} "
+                      f"{fields['summary']}"
+                      + (f" / 컴포넌트 {fields['components'][0]['name']}"
+                         if "components" in fields and needs_itsm(c) and not request_type else "")
                       + (f" / {epic_project} 에픽 생성 후 {link_type} 링크" if epic_project else ""))
                 if ticket and c.label not in existing:
                     print("    " + json.dumps(ticket, ensure_ascii=False, indent=2).replace("\n", "\n    "))
@@ -736,13 +799,25 @@ def create_issues(gh: GitHub, jira: Jira, org: str, project: str, labels: list[s
                         print(f"    └ {task_type}: {task['summary']}")
                 continue
             key = existing.get(c.label)
-            if not key:
+            if needs_itsm(c) and request_type:
+                answers = request_answers(c, fields, ticket, system_of(c), approver)
+                key = jira.create_request(service_desk, request_type, answers)
+                # 라벨은 양식에 없어서 만든 직후 붙인다. 이게 빠지면 다음 실행에서 중복 생성되므로 실패를 크게 알린다.
+                try:
+                    jira.update_fields(key, {"labels": fields["labels"]})
+                except HttpError:
+                    print(f"  !! {key} 를 만들었지만 라벨을 못 붙임. 다음 실행에서 중복 생성되니 라벨 "
+                          f"{fields['labels']} 를 직접 붙여 주세요.", file=sys.stderr)
+                    raise
+                print(f"  생성 {key} (시스템 변경 요청): {c.repo}@{c.sha[:7]} {fields['summary']}")
+            elif needs_itsm(c):
                 key = jira.create_issue(fields)
                 print(f"  생성 {key}: {c.repo}@{c.sha[:7]} {fields['summary']}")
             if epic_fields:
                 epic_key = jira.create_issue(epic_fields)
-                jira.link(key, epic_key, link_type)
-                print(f"  에픽 {epic_key} ↔ {key}: {epic_fields['summary']}")
+                if key:
+                    jira.link(key, epic_key, link_type)
+                print(f"  에픽 {epic_key}{f' ↔ {key}' if key else ''}: {epic_fields['summary']}")
                 for task in epic_tasks(c, ticket):
                     task_key = jira.create_issue(task_fields(c, detail, task, epic_project, task_type, epic_key,
                                                              labels, assignee))
@@ -762,11 +837,20 @@ def complete_merged(gh: GitHub, jira: Jira, project: str, labels: list[str], dry
     issues = list(jira.open_commit_issues(projects, [LABEL_PREFIX.rstrip("-"), *labels]))
     print(f"[완료] 아직 열린 커밋 이슈 {len(issues)}개 확인")
 
+    # 승인 흐름을 타는 ITSM 요청은 승인자·담당자가 상태를 옮긴다. 여기서는 머지 사실만 코멘트로 알린다.
+    approval_flow = bool(env("JIRA_REQUEST_TYPE_ID"))
+
     failed = 0
     for key, owner, repo, sha in issues:
         try:
             reason = gh.merge_reason(owner, repo, sha, base_branches)
             if not reason:
+                continue
+            if approval_flow and key.startswith(f"{project}-"):
+                if not dry_run:
+                    jira.comment(key, f"[automate-jira] {reason} 승인 절차에 따라 담당자가 상태를 진행해 주세요.")
+                    jira.add_label(key, MERGED_LABEL)
+                print(f"  {'[dry-run] ' if dry_run else ''}머지 알림 {key} (상태는 그대로 둠: {reason})")
                 continue
             path = jira.complete(key, preferred, f"[automate-jira] {reason}", dry_run)
             if not path:

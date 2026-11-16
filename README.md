@@ -17,6 +17,27 @@ macOS launchd로 내 컴퓨터에서 15분마다 실행됩니다.
 - LLM 호출이 실패하거나 `USE_LLM=false`면 커밋 메시지를 그대로 씁니다. 이슈 생성 자체는 막지 않습니다.
 - 문구를 미리 보려면: `DRY_RUN=true LOOKBACK_HOURS=336 GH_REPOS=sms ./run.sh`
 
+## ITSM 시스템 변경 요청 (승인 흐름)
+
+`JIRA_REQUEST_TYPE_ID`가 있으면 ITSM에 `작업` 대신 **「시스템 변경 요청(신규/개선)」**을 만듭니다.
+포털과 같은 서비스 데스크 API로 양식(form)에 답해서 만들기 때문에, 사내 자동화가 컴포넌트·담당자·승인자·ITGC 대상을 채우고 승인 흐름을 그대로 탑니다.
+
+```sh
+JIRA_SERVICE_DESK_ID=50
+JIRA_REQUEST_TYPE_ID=812                   # 시스템 변경 요청(신규/개선)
+ITSM_APPROVER_ACCOUNT_ID=<accountId>       # 양식의 '승인자 (부서 상급자)'
+REPO_ITSM_SYSTEMS="*=13931"               # 레포=양식의 '시스템' 선택지 id. * 는 나머지 전부
+```
+
+- 양식 답: 요약 = 티켓 제목, 개발 필요 이유 = LLM 배경, 상세 내용 = 티켓 본문(커밋 정보 포함), 마감일·희망 완료일 = 아니오.
+- 라벨은 양식에 없어서 만든 직후 붙입니다. 이 라벨로 중복 생성을 막습니다.
+- 지금은 `*=13931`로 **모든 레포의 커밋을 SMS (매장관리시스템)으로** 만듭니다. 레포별로 다르게 하려면 `sms=13931;fnco-eas=14024;*=13931`처럼 씁니다.
+- **`REPO_ITSM_SYSTEMS`에 없고 `*`도 없는 레포는 ITSM에 만들지 않습니다.** 시스템이 필수 항목이고, 일부 시스템(ERP·SAP·온라인몰 등)은 세부 영역까지 필수라서입니다.
+- **ITSM 요청의 상태는 자동으로 바꾸지 않습니다.** 머지되면 머지 근거를 코멘트로 한 번 남기고 `gh-merged` 라벨을 붙입니다. 승인과 상태 진행은 승인자·담당자가 합니다.
+- SMSDEV 에픽·작업은 예전처럼 머지되면 자동으로 완료됩니다.
+
+시스템 선택지 id 예: `13931` SMS (매장관리시스템), `14024` EAS, `13926` S-ERP, `13933` WMS, `14031` SCM API.
+
 ## 레포별 컴포넌트와 에픽
 
 특정 레포의 커밋에는 ITSM 컴포넌트를 붙이고, 개발 프로젝트에 에픽을 따로 만들 수 있습니다.
@@ -43,9 +64,11 @@ REPO_EPIC_PROJECTS=sms=SMSDEV
 2. 또는 커밋이 레포의 **기본 브랜치**에 들어가 있음 (PR 없이 직접 push한 경우)
 
 둘 중 하나라도 해당하면 머지 근거를 코멘트로 남기고 완료 상태로 옮깁니다.
+(시스템 변경 요청으로 만든 ITSM 건은 예외입니다. 코멘트만 남기고 상태는 그대로 둡니다.)
 
 - 상태 분류가 '완료'인 전환을 쓰되, **취소·거절·반려** 같은 전환은 제외합니다. ITSM에는 '할 일 → 취소'가 완료 분류로 있습니다.
 - ITSM처럼 '할 일'에서 '완료'로 바로 갈 수 없으면 **'진행 중'을 거쳐서** 갑니다 (할 일 → 진행 중 → 완료).
+- `보류`처럼 작업을 멈추는 상태는 거치지 않습니다.
 - 특정 전환을 쓰고 싶으면 `JIRA_DONE_TRANSITION`에 이름을 지정하세요.
 - 방금 만든 이슈는 Jira 검색 인덱스에 늦게 반영될 수 있습니다. 그런 경우 다음 실행에서 완료 처리됩니다.
 
@@ -90,6 +113,10 @@ macOS는 launchd 작업이 `~/Documents` 같은 보호된 폴더를 읽지 못�
 | `JIRA_API_TOKEN` | ✅ | https://id.atlassian.com/manage-profile/security/api-tokens |
 | `JIRA_PROJECT_KEY` | ✅ | `ITSM` |
 | `JIRA_ISSUE_TYPE` | | ITSM·ERPTEST 모두 `작업` (기본값 `Task`. 없는 유형이면 사용 가능한 목록을 출력하고 멈춤) |
+| `JIRA_SERVICE_DESK_ID` | | ITSM 서비스 데스크 id. `50` |
+| `JIRA_REQUEST_TYPE_ID` | | 있으면 이 요청 유형으로 만들고 상태는 안 바꿈. `812` |
+| `ITSM_APPROVER_ACCOUNT_ID` | | 요청 유형을 쓸 때 필수. 승인자(부서 상급자) accountId |
+| `REPO_ITSM_SYSTEMS` | | 레포별 양식 '시스템' 선택지 id. `*`는 나머지 전부. 없는 레포는 ITSM에 안 만듦 |
 | `JIRA_LABELS` | | `auto-commit` (쉼표로 여러 개) |
 | `JIRA_ASSIGNEE_ACCOUNT_ID` | | `me`(기본) / `none` / accountId |
 | `REPO_COMPONENTS` | | 레포별 ITSM 컴포넌트. 예: `"sms=SMS (매장관리시스템)"` |
