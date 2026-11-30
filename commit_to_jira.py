@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -318,6 +319,28 @@ class Jira:
     def transitions(self, key: str, with_fields: bool = False) -> list[dict]:
         query = "?expand=transitions.fields" if with_fields else ""
         return self.call("GET", f"/rest/api/3/issue/{key}/transitions{query}")["transitions"]
+
+    def cloud_id(self) -> str:
+        if not hasattr(self, "_cloud_id"):
+            self._cloud_id = self.call("GET", "/_edge/tenant_info")["cloudId"]
+        return self._cloud_id
+
+    def run_manual_rule(self, rule_id: str, issue_id: str) -> None:
+        """이슈 화면의 '자동화' 메뉴에서 수동 규칙을 누르는 것과 같다 (Jira 웹이 쓰는 내부 API)."""
+        cloud = self.cloud_id()
+        result = self.call("POST", f"/gateway/api/automation/internal-api/jira/{cloud}/pro/rest/v1/rules/manual/"
+                                   f"invocation/{rule_id}", {"objects": [f"ari:cloud:jira:{cloud}:issue/{issue_id}"]})
+        statuses = [i.get("status") for i in result.get("invocations", [])]
+        if statuses != ["SUCCESS"]:
+            raise RuntimeError(f"자동화 규칙 실행 실패: {result}")
+
+    @staticmethod
+    def linked_dev_issue(issue: dict, link_type: str, own_project: str) -> str | None:
+        for link in issue["fields"].get("issuelinks", []):
+            other = link.get("outwardIssue") or link.get("inwardIssue")
+            if link["type"]["name"] == link_type and other and not other["key"].startswith(f"{own_project}-"):
+                return other["key"]
+        return None
 
     def status(self, key: str) -> dict:
         return self.call("GET", f"/rest/api/3/issue/{key}?fields=status")["fields"]["status"]
@@ -752,6 +775,7 @@ def create_issues(gh: GitHub, jira: Jira, state: State, org: str, project: str, 
     # 요청의 필수 항목인 '시스템' 을 정할 수 없는 레포(REPO_ITSM_SYSTEMS 에 없고 * 기본값도 없음)는 ITSM 에 만들지 않는다.
     request_type = env("JIRA_REQUEST_TYPE_ID")
     systems = env_map("REPO_ITSM_SYSTEMS")
+    erp_rule = bool(request_type and env("ERP_RULE_ID"))
 
     def repo_name(c: Commit) -> str:
         return c.repo.split("/", 1)[1]
@@ -764,6 +788,8 @@ def create_issues(gh: GitHub, jira: Jira, state: State, org: str, project: str, 
 
     # 에픽은 ITSM 이슈와 따로 확인한다. 에픽 생성만 실패했던 커밋은 다음 실행에서 에픽만 다시 만든다.
     def needs_epic(c: Commit) -> bool:
+        if erp_rule:  # 에픽은 ITSM 자동화 규칙이 만든다 (link_erp_epics)
+            return False
         return repo_name(c) in epic_projects and "epic" not in state.get(c.sha)
 
     unmapped = sorted({repo_name(c) for c in commits if "itsm" not in state.get(c.sha) and not needs_itsm(c)})
@@ -812,6 +838,10 @@ def create_issues(gh: GitHub, jira: Jira, state: State, org: str, project: str, 
                       + (f" / {epic_project} 에픽 생성 후 {link_type} 링크" if epic_project else ""))
                 if ticket and needs_itsm(c):
                     print("    " + json.dumps(ticket, ensure_ascii=False, indent=2).replace("\n", "\n    "))
+                if erp_rule and needs_itsm(c):
+                    print("    요구사항 승인 후 'ERP 프로젝트로 이슈 생성 및 연결 처리' 규칙으로 에픽 생성, 그 아래 작업:")
+                    for task in epic_tasks(c, ticket):
+                        print(f"    └ {task_type}: {task['summary']}")
                 if epic_project:
                     for task in epic_tasks(c, ticket):
                         print(f"    └ {task_type}: {task['summary']}")
@@ -824,6 +854,10 @@ def create_issues(gh: GitHub, jira: Jira, state: State, org: str, project: str, 
                 state.save()
                 if labels:  # 라벨은 양식에 없어서 만든 직후 붙인다
                     jira.update_fields(e["itsm"], {"labels": labels})
+                if erp_rule:  # 에픽은 나중에 규칙이 만든다. 그 아래 둘 작업만 미리 적어 둔다
+                    e["task_plan"] = [task_fields(c, task, "", task_type, "", labels, assignee)
+                                      for task in epic_tasks(c, ticket)]
+                    state.save()
                 print(f"  생성 {e['itsm']} (시스템 변경 요청): {c.repo}@{c.sha[:7]} {fields['summary']}")
             elif needs_itsm(c):
                 e["itsm"] = jira.create_issue(fields)
@@ -910,6 +944,74 @@ def option_value(meta: dict, value: str) -> list | dict:
 
 def env_list(name: str, default: str) -> list[str]:
     return [s.strip() for s in env(name, default).split(",") if s.strip()]
+
+
+def link_erp_epics(jira: Jira, state: State, dry_run: bool) -> int:
+    """ITSM 의 수동 자동화 규칙 'ERP 프로젝트로 이슈 생성 및 연결 처리' 를 대신 실행한다.
+
+    규칙은 요청의 시스템에 맞는 개발 프로젝트(SMS → SMSDEV)에 제목·설명을 복사한 에픽을 만들고
+    Problem/Incident 로 연결한다. 요구사항 승인 뒤(요청 승인 대기 중이 아닐 때) 한 번만 실행하고,
+    생긴 에픽 아래에 미리 적어 둔 작업(task_plan)을 만든다. 이미 연결된 개발 이슈가 있으면 그걸 쓴다.
+    """
+    rule_id = env("ERP_RULE_ID")
+    link_type = env("ERP_LINK_TYPE", "Problem/Incident")
+    waiting = set(env_list("ERP_RULE_WAIT", "요청 승인 대기 중"))
+    project = env("JIRA_PROJECT_KEY")
+    pending = [e for e in state.data.values() if e.get("itsm") and not e.get("epic") and not e.get("erp_done")]
+    print(f"[에픽] 개발 프로젝트 에픽 연결을 확인할 요청 {len(pending)}개")
+    failed = 0
+    for e in pending:
+        key = e["itsm"]
+        try:
+            try:
+                issue = jira.call("GET", f"/rest/api/3/issue/{key}?fields=status,issuelinks")
+            except HttpError as err:
+                if err.status != 404:
+                    raise
+                e["erp_done"] = True
+                continue
+            status = issue["fields"]["status"]
+            linked = jira.linked_dev_issue(issue, link_type, project)
+            if not linked:
+                if status["statusCategory"]["key"] == "done":  # 취소·완료된 요청에는 만들지 않는다
+                    e["erp_done"] = True
+                    continue
+                if status["name"] in waiting or e.get("erp_invoked"):
+                    continue
+                if dry_run:
+                    print(f"  [dry-run] {key} 에 ERP 프로젝트 이슈 생성 규칙 실행")
+                    continue
+                jira.run_manual_rule(rule_id, issue["id"])
+                e["erp_invoked"] = True
+                state.save()
+                for _ in range(10):  # 규칙은 비동기로 돈다
+                    time.sleep(3)
+                    linked = jira.linked_dev_issue(jira.call("GET", f"/rest/api/3/issue/{key}?fields=issuelinks"),
+                                                   link_type, project)
+                    if linked:
+                        break
+                if not linked:
+                    print(f"  {key}: 규칙을 실행했지만 아직 연결된 이슈가 없음. 다음 실행에서 다시 확인", file=sys.stderr)
+                    continue
+            e["epic"] = linked
+            print(f"  에픽 {linked} ↔ {key}")
+            epic_project = linked.split("-", 1)[0]
+            for fields in e.get("task_plan", []):
+                if dry_run:
+                    break
+                fields = {**fields, "project": {"key": epic_project}, "parent": {"key": linked}}
+                task_key = jira.create_issue(fields)
+                e["tasks"].append(task_key)
+                e["task_plan"] = e["task_plan"][1:]
+                state.save()
+                print(f"    └ {fields['issuetype']['name']} {task_key}: {fields['summary']}")
+            e.pop("task_plan", None)
+        except (HttpError, RuntimeError) as err:
+            failed += 1
+            print(f"  실패 {key}: {err}", file=sys.stderr)
+        if not dry_run:
+            state.save()
+    return failed
 
 
 def advance_requests(jira: Jira, state: State, dry_run: bool) -> int:
@@ -1037,6 +1139,8 @@ def main() -> int:
                 state.save()
 
         failed = create_issues(gh, jira, state, org, project, labels, dry_run)
+        if env("JIRA_REQUEST_TYPE_ID") and env("ERP_RULE_ID"):
+            failed += link_erp_epics(jira, state, dry_run)
         if env("JIRA_REQUEST_TYPE_ID") and env_bool("AUTO_ADVANCE", True):
             failed += advance_requests(jira, state, dry_run)
         if env_bool("AUTO_DONE_ON_MERGE", True):
