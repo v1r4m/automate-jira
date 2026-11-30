@@ -33,7 +33,11 @@ REPO_ITSM_SYSTEMS="*=13931"               # 레포=양식의 '시스템' 선택�
 - 양식 답: 요약 = 티켓 제목, 개발 필요 이유 = LLM 배경, 상세 내용 = 티켓 본문, 마감일·희망 완료일 = 아니오.
 - 지금은 `*=13931`로 **모든 레포의 커밋을 SMS (매장관리시스템)으로** 만듭니다. 레포별로 다르게 하려면 `sms=13931;fnco-eas=14024;*=13931`처럼 씁니다.
 - **`REPO_ITSM_SYSTEMS`에 없고 `*`도 없는 레포는 ITSM에 만들지 않습니다.** 시스템이 필수 항목이고, 일부 시스템(ERP·SAP·온라인몰 등)은 세부 영역까지 필수라서입니다.
-- **승인은 사람이 합니다.** 자동으로 옮기는 단계는 하나뿐입니다. 승인자가 요구사항을 승인해 요청이 `요구 사항 분석 중`이 되면, 담당자 몫인 변경 유형(`프로그램·DB 구조 변경`)을 채워 `개발 승인 대기 중`으로 넘깁니다. 요청마다 한 번만 넘기고, 사람이 나중에 분석 단계로 되돌린 요청은 다시 건드리지 않습니다. 끄려면 `AUTO_DEV_APPROVAL=false`.
+- **승인은 사람이 합니다.** 요구사항·개발·배포 승인은 승인자가 하고, 스크립트는 담당자 몫인 단계만 대신 진행합니다.
+  - `요구 사항 분석 중` → 변경 유형(`프로그램·DB 구조 변경`)을 채워 `개발 승인 대기 중`
+  - `할 일` → `진행 중` → `테스트 중`
+  - `테스트 중` → 테스트(UAT) 승인. UAT 승인자가 나일 때만 하고, 다른 사람이면 기다립니다.
+  - 상태마다 한 번만 진행합니다. 사람이 앞 단계로 되돌린 요청은 그 단계를 다시 진행하지 않습니다. 끄려면 `AUTO_ADVANCE=false`, 테스트 승인만 끄려면 `AUTO_UAT_APPROVAL=false`.
 - 머지되면 "운영 반영되었습니다. 승인 절차에 따라 진행 부탁드립니다." 코멘트를 한 번 남깁니다. 그 뒤의 상태 진행은 승인자·담당자가 합니다.
 - SMSDEV 에픽·작업은 예전처럼 머지되면 자동으로 완료됩니다.
 
@@ -124,11 +128,13 @@ macOS는 launchd 작업이 `~/Documents` 같은 보호된 폴더를 읽지 못�
 | `JIRA_REQUEST_TYPE_ID` | | 있으면 이 요청 유형으로 만들고 상태는 안 바꿈. `812` |
 | `ITSM_APPROVER_ACCOUNT_ID` | | 요청 유형을 쓸 때 필수. 승인자(부서 상급자) accountId |
 | `REPO_ITSM_SYSTEMS` | | 레포별 양식 '시스템' 선택지 id. `*`는 나머지 전부. 없는 레포는 ITSM에 안 만듦 |
-| `AUTO_DEV_APPROVAL` | | `true`. 요구사항이 승인된 요청을 개발 승인 대기로 넘김 |
+| `AUTO_ADVANCE` | | `true`. 담당자 몫인 단계(분석→개발 승인 대기, 할 일→진행 중→테스트 중)를 대신 진행 |
+| `AUTO_UAT_APPROVAL` | | `true`. 테스트 중이고 내가 UAT 승인자면 승인 |
 | `ITSM_CHANGE_TYPE` | | `프로그램·DB 구조 변경`. 넘길 때 채우는 변경 유형 |
 | `ITSM_CHANGE_TYPE_FIELD` | | `customfield_12207` (변경 유형) |
 | `ITSM_ADVANCE_FROM` / `ITSM_ADVANCE_TO` | | `요구 사항 분석 중` → `개발 승인 대기 중` |
-| `ITSM_ADVANCE_WAIT` | | `요청 승인 대기 중`. 이 상태면 다음 실행에서 다시 확인 |
+| `ITSM_ADVANCE_WAIT` | | `요청 승인 대기 중,개발 승인 대기 중,보류`. 이 상태면 다음 실행에서 다시 확인 |
+| `ITSM_TODO_STATUS` / `ITSM_PROGRESS_STATUS` / `ITSM_TEST_STATUS` | | `할 일` / `진행 중` / `테스트 중` |
 | `JIRA_LABELS` | | 비움(기본). 붙이고 싶은 라벨이 있으면 쉼표로 |
 | `STATE_FILE` | | `~/Library/Application Support/automate-jira/state.json`. 손으로 돌려도 launchd와 같은 파일을 씁니다 |
 | `JIRA_ASSIGNEE_ACCOUNT_ID` | | `me`(기본) / `none` / accountId |

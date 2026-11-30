@@ -674,9 +674,10 @@ def require_issue_type(jira: Jira, project: str, issue_type: str, env_name: str)
 class State:
     """커밋별로 만든 이슈를 기억하는 로컬 파일.
 
-    {sha: {"repo": "owner/name", "itsm": key, "epic": key, "tasks": [key, ...], "merged": bool, "advanced": bool}}
-    merged 는 머지 처리(완료 전환·운영 반영 코멘트)를 끝냈다는 뜻이고,
-    advanced 는 ITSM 요청을 개발 승인 단계로 넘겼거나 넘길 필요가 없어졌다는 뜻이다.
+    {sha: {"repo": "owner/name", "itsm": key, "epic": key, "tasks": [key, ...], "merged": bool,
+           "steps": [상태, ...], "flow_done": bool}}
+    merged 는 머지 처리(완료 전환·운영 반영 코멘트)를 끝냈다는 뜻이다.
+    steps 는 ITSM 요청에서 대신 진행한 상태들, flow_done 은 더 진행할 단계가 없다는 뜻이다.
     """
 
     def __init__(self, path: str):
@@ -907,59 +908,106 @@ def option_value(meta: dict, value: str) -> list | dict:
     return [picked] if meta.get("schema", {}).get("type") == "array" else picked
 
 
-def advance_requests(jira: Jira, state: State, dry_run: bool) -> int:
-    """승인자가 요구사항을 승인해 '요구 사항 분석 중' 이 된 요청을 변경 유형을 채워 '개발 승인 대기 중' 으로 넘긴다.
+def env_list(name: str, default: str) -> list[str]:
+    return [s.strip() for s in env(name, default).split(",") if s.strip()]
 
-    요청마다 한 번만 넘긴다(advanced). 사람이 나중에 분석 단계로 되돌린 요청은 다시 건드리지 않는다.
+
+def advance_requests(jira: Jira, state: State, dry_run: bool) -> int:
+    """스크립트가 만든 ITSM 요청에서 담당자 몫인 단계를 대신 진행한다.
+
+      요구 사항 분석 중 → 개발 승인 대기 중  (변경 유형을 채움)
+      할 일            → 진행 중
+      진행 중          → 테스트 중
+      테스트 중        → 테스트(UAT) 승인  (내가 승인자일 때만)
+
+    승인자 몫인 요구사항·개발·배포 승인은 건드리지 않고 기다린다.
+    상태마다 한 번만 처리한다(steps). 사람이 앞 단계로 되돌린 요청은 그 단계를 다시 진행하지 않는다.
+    더 진행할 게 없는 상태(배포 승인 단계, 완료, 취소 등)에 이르면 flow_done 으로 표시하고 더 보지 않는다.
     """
-    source = env("ITSM_ADVANCE_FROM", "요구 사항 분석 중")
-    target = env("ITSM_ADVANCE_TO", "개발 승인 대기 중")
-    waiting = {s.strip() for s in env("ITSM_ADVANCE_WAIT", "요청 승인 대기 중").split(",") if s.strip()}
+    analysis = env("ITSM_ADVANCE_FROM", "요구 사항 분석 중")
+    moves = {
+        analysis: env("ITSM_ADVANCE_TO", "개발 승인 대기 중"),
+        env("ITSM_TODO_STATUS", "할 일"): env("ITSM_PROGRESS_STATUS", "진행 중"),
+        env("ITSM_PROGRESS_STATUS", "진행 중"): env("ITSM_TEST_STATUS", "테스트 중"),
+    }
+    testing = env("ITSM_TEST_STATUS", "테스트 중")
+    waiting = set(env_list("ITSM_ADVANCE_WAIT", "요청 승인 대기 중,개발 승인 대기 중,보류"))
+    approve_test = env_bool("AUTO_UAT_APPROVAL", True)
     field = env("ITSM_CHANGE_TYPE_FIELD", "customfield_12207")
     value = env("ITSM_CHANGE_TYPE", "프로그램·DB 구조 변경")
+    me = jira.my_account_id()
 
-    pending = [(sha, e) for sha, e in state.data.items() if e.get("itsm") and not e.get("advanced")]
-    print(f"[개발 승인] 요구사항 승인 확인 대기 요청 {len(pending)}개 확인")
+    for e in state.data.values():  # 예전 버전(advanced 하나만 기록)에서 넘어온 항목
+        if "advanced" in e:
+            e.setdefault("steps", [analysis] if e.pop("advanced") else [])
+
+    pending = [e for e in state.data.values() if e.get("itsm") and not e.get("flow_done")]
+    print(f"[진행] 진행할 단계를 확인할 요청 {len(pending)}개")
     failed = 0
-    for sha, e in pending:
+    for e in pending:
         key = e["itsm"]
+        steps = e.setdefault("steps", [])
         try:
-            try:
-                status = jira.status(key)
-            except HttpError as err:
-                if err.status != 404:
-                    raise
-                e["advanced"] = True  # 지워진 요청
-                continue
-            if status["name"] in waiting:  # 아직 요구사항 승인 전
-                continue
-            if status["name"] != source:  # 이미 사람이 넘겼거나 취소·완료됨
-                e["advanced"] = True
-                continue
-            transition = next((t for t in jira.transitions(key, with_fields=True) if t["to"]["name"] == target), None)
-            if not transition:
-                failed += 1
-                print(f"  {key}: '{target}' 로 가는 전환이 없음", file=sys.stderr)
-                continue
-            body: dict = {"transition": {"id": transition["id"]}}
-            meta = transition.get("fields", {}).get(field)
-            if dry_run:
-                print(f"  [dry-run] {key} → {target} (변경 유형: {value})")
-                continue
-            if meta:
-                body["fields"] = {field: option_value(meta, value)}
-            else:  # 예전 워크플로는 전환 화면에 필드가 없어서 먼저 편집으로 채운다
-                meta = jira.editable_field(key, field)
-                if meta:
-                    jira.update_fields(key, {field: option_value(meta, value)})
-            jira.call("POST", f"/rest/api/3/issue/{key}/transitions", body)
-            e["advanced"] = True
-            print(f"  {key} → {target} (변경 유형: {value})")
+            for _ in range(len(moves) + 1):  # 할 일 → 진행 중 → 테스트 중 → 승인을 한 번에 이어서 간다
+                try:
+                    status = jira.status(key)
+                except HttpError as err:
+                    if err.status != 404:
+                        raise
+                    e["flow_done"] = True  # 지워진 요청
+                    break
+                name = status["name"]
+                if name in waiting or name in steps:  # 승인 대기 중이거나, 이미 한 번 진행한 단계로 되돌아옴
+                    break
+                if name == testing:
+                    if not approve_test:
+                        break
+                    approval = next((a for a in jira.call("GET", f"/rest/servicedeskapi/request/{key}/approval")["values"]
+                                     if a["finalDecision"] == "pending" and a.get("canAnswerApproval")
+                                     and any(x["approver"]["accountId"] == me for x in a["approvers"])), None)
+                    if not approval:  # UAT 가 다른 사람이면 그 사람이 승인할 때까지 기다린다
+                        break
+                    if dry_run:
+                        print(f"  [dry-run] {key} 테스트 승인 ({approval['name']})")
+                        break
+                    jira.call("POST", f"/rest/servicedeskapi/request/{key}/approval/{approval['id']}",
+                              {"decision": "approve"})
+                    steps.append(name)
+                    print(f"  {key} 테스트 승인")
+                    break  # 다음은 배포 승인 단계라 사람 몫이다
+                target = moves.get(name)
+                if not target:  # 더 진행할 단계가 없음 (배포 승인 단계, 완료, 취소 등)
+                    if status["statusCategory"]["key"] == "done" or testing in steps:
+                        e["flow_done"] = True
+                    break
+                transition = next((t for t in jira.transitions(key, with_fields=True) if t["to"]["name"] == target),
+                                  None)
+                if not transition:
+                    steps.append(name)  # 이 워크플로에는 없는 길. 매번 다시 시도하지 않는다
+                    print(f"  {key}: '{name}' 에서 '{target}' 로 가는 전환이 없어 건너뜀", file=sys.stderr)
+                    break
+                if dry_run:
+                    print(f"  [dry-run] {key} {name} → {target}")
+                    break
+                body: dict = {"transition": {"id": transition["id"]}}
+                note = ""
+                if name == analysis:
+                    meta = transition.get("fields", {}).get(field)
+                    if meta:
+                        body["fields"] = {field: option_value(meta, value)}
+                    elif meta := jira.editable_field(key, field):  # 예전 워크플로는 전환 화면에 필드가 없다
+                        jira.update_fields(key, {field: option_value(meta, value)})
+                    note = f" (변경 유형: {value})"
+                jira.call("POST", f"/rest/api/3/issue/{key}/transitions", body)
+                steps.append(name)
+                print(f"  {key} {name} → {target}{note}")
+                if target in waiting:
+                    break
         except (HttpError, RuntimeError) as err:
             failed += 1
             print(f"  실패 {key}: {err}", file=sys.stderr)
-    if not dry_run:
-        state.save()
+        if not dry_run:
+            state.save()
     return failed
 
 
@@ -989,7 +1037,7 @@ def main() -> int:
                 state.save()
 
         failed = create_issues(gh, jira, state, org, project, labels, dry_run)
-        if env("JIRA_REQUEST_TYPE_ID") and env_bool("AUTO_DEV_APPROVAL", True):
+        if env("JIRA_REQUEST_TYPE_ID") and env_bool("AUTO_ADVANCE", True):
             failed += advance_requests(jira, state, dry_run)
         if env_bool("AUTO_DONE_ON_MERGE", True):
             failed += complete_merged(gh, jira, state, project, dry_run)
