@@ -342,6 +342,16 @@ class Jira:
                 return other["key"]
         return None
 
+    def cancel(self, key: str, dry_run: bool) -> str | None:
+        """취소 상태로 바로 가는 전환이 있으면 옮긴다."""
+        step = next((t for t in self.transitions(key) if t["to"]["statusCategory"]["key"] == "done"
+                     and any(w in f"{t['name']} {t['to']['name']}".lower() for w in ("취소", "cancel"))), None)
+        if not step:
+            return None
+        if not dry_run:
+            self.call("POST", f"/rest/api/3/issue/{key}/transitions", {"transition": {"id": step["id"]}})
+        return step["to"]["name"]
+
     def status(self, key: str) -> dict:
         return self.call("GET", f"/rest/api/3/issue/{key}?fields=status")["fields"]["status"]
 
@@ -1113,6 +1123,72 @@ def advance_requests(jira: Jira, state: State, dry_run: bool) -> int:
     return failed
 
 
+def close_dev_issues(jira: Jira, state: State, project: str, dry_run: bool) -> int:
+    """개발 프로젝트(SMSDEV 등)에서 내게 할당된 열린 이슈 중, 연결된 ITSM 이 종결됐거나 커밋이 머지된 것을 닫는다.
+
+    - 커밋이 머지됐거나 ITSM 이 완료됨 → 완료 (에픽이면 아래 작업부터)
+    - ITSM 이 취소됨(머지 안 됨)      → 취소
+    규칙이 나중에 만든 에픽처럼 머지 처리 뒤에 생긴 이슈도 여기서 닫힌다.
+    """
+    dev_projects = env_list("DEV_CLOSE_PROJECTS", ",".join(sorted(set(env_map("REPO_EPIC_PROJECTS").values()))))
+    if not dev_projects:
+        return 0
+    preferred = env("JIRA_DONE_TRANSITION")
+    merged_keys = {k for e in state.data.values() if e.get("merged")
+                   for k in [e.get("epic"), *e.get("tasks", [])] if k}
+    in_projects = ", ".join(f'"{p}"' for p in dev_projects)
+    body = {"jql": f"project in ({in_projects}) AND assignee = currentUser() AND statusCategory != Done "
+                   f"AND parent is EMPTY ORDER BY key",
+            "fields": ["issuelinks", "summary"], "maxResults": 100}
+    issues = []
+    while True:
+        result = jira.call("POST", "/rest/api/3/search/jql", body)
+        issues += result.get("issues", [])
+        if not result.get("nextPageToken"):
+            break
+        body["nextPageToken"] = result["nextPageToken"]
+
+    itsm_cache: dict[str, dict] = {}
+
+    def itsm_status(key: str) -> dict:
+        if key not in itsm_cache:
+            itsm_cache[key] = jira.status(key)
+        return itsm_cache[key]
+
+    print(f"[종결] {', '.join(dev_projects)} 에서 내 열린 이슈 {len(issues)}개 확인")
+    failed = 0
+    for issue in issues:
+        key = issue["key"]
+        try:
+            linked = [(link.get("outwardIssue") or link.get("inwardIssue"))["key"]
+                      for link in issue["fields"].get("issuelinks", [])]
+            itsm = [k for k in linked if k.startswith(f"{project}-")]
+            statuses = [itsm_status(k) for k in itsm]
+            if key in merged_keys or any(st["statusCategory"]["key"] == "done"
+                                         and not any(w in st["name"].lower() for w in NOT_DONE_WORDS)
+                                         for st in statuses):
+                cancel, reason = False, "머지됨" if key in merged_keys else "ITSM 완료"
+            elif statuses and all(st["statusCategory"]["key"] == "done" for st in statuses):
+                cancel, reason = True, "ITSM 취소"
+            else:
+                continue
+            children = jira.call("POST", "/rest/api/3/search/jql", {
+                "jql": f"parent = {key} AND statusCategory != Done", "fields": ["summary"], "maxResults": 100,
+            }).get("issues", [])
+            for target in [*(c["key"] for c in children), key]:
+                path = jira.cancel(target, dry_run) if cancel else jira.complete(target, preferred, None, dry_run)
+                if not path:
+                    failed += 1
+                    print(f"  {target}: {'취소' if cancel else '완료'}로 보낼 전환을 찾지 못함", file=sys.stderr)
+                    continue
+                print(f"  {'[dry-run] ' if dry_run else ''}{'취소' if cancel else '완료'} {target} → {path} "
+                      f"({reason}: {', '.join(itsm) or '-'})")
+        except (HttpError, RuntimeError) as err:
+            failed += 1
+            print(f"  실패 {key}: {err}", file=sys.stderr)
+    return failed
+
+
 def main() -> int:
     dry_run = env_bool("DRY_RUN", False)
     gh = GitHub(env("GH_TOKEN", required=True))
@@ -1145,6 +1221,8 @@ def main() -> int:
             failed += advance_requests(jira, state, dry_run)
         if env_bool("AUTO_DONE_ON_MERGE", True):
             failed += complete_merged(gh, jira, state, project, dry_run)
+        if env_bool("AUTO_CLOSE_DEV", True):
+            failed += close_dev_issues(jira, state, project, dry_run)
     return 1 if failed else 0
 
 
